@@ -3,7 +3,7 @@
 
 # Base image pinned by digest for a reproducible, tamper-resistant build (the tag is
 # kept for readability). Dependabot refreshes the digest when a newer image ships.
-FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
