@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Base image pinned by digest for a reproducible, tamper-resistant build (the tag is
-# kept for readability). Dependabot refreshes the digest when a newer image ships.
-FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+# kept for readability). apt-get upgrade below applies Debian security fixes released
+# after the base digest; bump the digest by hand to move to a newer base.
+FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y curl libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get upgrade -y && apt-get install -y curl libpq-dev && rm -rf /var/lib/apt/lists/*
 
 # requirements.txt is a fully pinned, hashed lock (generated from requirements.in via
 # `make lock`). --require-hashes makes the build install exactly those audited artifacts

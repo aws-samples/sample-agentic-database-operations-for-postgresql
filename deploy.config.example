@@ -44,9 +44,11 @@ INITIAL_ADMIN_EMAIL =
 # shell. An earlier version did store one, and it pointed a `make destroy` at a
 # different account than the operator was in.
 #
-# `make preflight` and every destructive command print the account they resolved, so you
-# can see where a command is about to land. For a one-off override without touching the
-# shell: `make deploy AWS_PROFILE=<name>`.
+# `make preflight` prints the account it resolved, and every command that deploys or
+# deletes prints the account, region, profile and stack and stops until you type the
+# account id (or set CONFIRM_AWS_ACCOUNT=<id> for scripts), so you can see where a command
+# is about to land. For a one-off override without touching the shell:
+# `make deploy AWS_PROFILE=<name>`.
 
 # The account this environment was created in, recorded on its first run. It does not
 # choose the account - the shell does - it only makes every deploy, stage and destroy

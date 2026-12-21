@@ -95,7 +95,9 @@ echo "   authenticated to ECR"
 BACKEND_IMAGE_URI="${REGISTRY}/${BACKEND_REPO}:${TAG}"
 echo ""
 echo "📦 backend -> $BACKEND_REPO:$TAG"
-( cd "$REPO_ROOT/backend" && "$CONTAINER_CMD" build --platform linux/arm64 -t "$BACKEND_IMAGE_URI" . )
+# --pull --no-cache: every build starts from the pinned base and re-runs apt-get upgrade,
+# so the image carries the Debian security fixes available on the day it is built.
+( cd "$REPO_ROOT/backend" && "$CONTAINER_CMD" build --pull --no-cache --platform linux/arm64 -t "$BACKEND_IMAGE_URI" . )
 "$CONTAINER_CMD" push "$BACKEND_IMAGE_URI"
 # Deploy by immutable digest, not the resolvable tag.
 BACKEND_IMAGE_URI="$(digest_uri "$BACKEND_REPO" "$REGISTRY" "$TAG")"
@@ -132,7 +134,7 @@ stage_copy "$REPO_ROOT/backend/tools/aws/host_routes.py"    "$REPO_ROOT/batch/to
 mkdir -p "$REPO_ROOT/batch/certs"
 stage_copy "$REPO_ROOT/backend/certs/rds-global-bundle.pem" "$REPO_ROOT/batch/certs/rds-global-bundle.pem"
 
-( cd "$REPO_ROOT/batch" && "$CONTAINER_CMD" build --platform linux/arm64 -t "$BATCH_IMAGE_URI" . )
+( cd "$REPO_ROOT/batch" && "$CONTAINER_CMD" build --pull --no-cache --platform linux/arm64 -t "$BATCH_IMAGE_URI" . )
 "$CONTAINER_CMD" push "$BATCH_IMAGE_URI"
 # Deploy by immutable digest, not the resolvable tag.
 BATCH_IMAGE_URI="$(digest_uri "$BATCH_REPO" "$REGISTRY" "$TAG")"

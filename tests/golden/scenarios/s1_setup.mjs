@@ -121,16 +121,29 @@ export default {
       await page.waitForTimeout(300)   // the map's mount effects run against the 0 px canvas
       h.expect(((await map.boundingBox())?.width || 0) < 1, 'the canvas was not held at 0 px (the step tests nothing)')
       await hold.evaluate(n => n.remove())
+      // The map fits in the frame after the canvas gets its size (ResizeObserver, then a
+      // React commit). A two-database layout lies inside the canvas at the identity
+      // transform too, so wait for the fit itself: the viewport leaving the identity.
+      const viewport = page.locator('svg[aria-label^="Network map"] [data-viewport]')
+      const identity = 'translate(0 0) scale(1)'
+      await h.eventually(async () => (await viewport.getAttribute('transform')) !== identity,
+        { what: 'the map fitted on its own once its canvas was laid out', timeout: 5000 })
       for (const db of ['orders-db', 'billing-cluster']) {
         await h.eventually(async () => (await boxInMap(page, db)).inside,
           { what: `the ${db} box inside the topology map once its canvas is laid out`, timeout: 5000 })
       }
-      const viewport = page.locator('svg[aria-label^="Network map"] [data-viewport]')
+      // Pressing Fit to view on a map that already fitted itself changes nothing, and a
+      // commit that changes nothing leaves no trace to wait for. So watch the transform
+      // over a window long enough for the click's render to land: it has to stay at the
+      // map's own value throughout, which is what proves the map was already fitted.
       const own = await viewport.getAttribute('transform')
       await page.getByRole('button', { name: 'Fit to view' }).click()
-      await page.waitForTimeout(100)
-      const fitted = await viewport.getAttribute('transform')
-      h.expect(fitted === own, `the map was not fitted on its own (${own}; Fit to view gives ${fitted})`, 15)
+      const until = Date.now() + 500
+      while (Date.now() < until) {
+        const fitted = await viewport.getAttribute('transform')
+        h.expect(fitted === own, `the map was not fitted on its own (${own}; Fit to view gives ${fitted})`, 15)
+        await page.waitForTimeout(50)
+      }
     })
 
     await h.step('add an operator on purpose', a, async () => {

@@ -12,6 +12,9 @@ An autonomous, multi-agent DBA for your PostgreSQL fleet. Lean supervisor agents
 > deployment as having the same sensitivity as the databases it is pointed at. See
 > the [security model](docs/ARCHITECTURE.md#security-model) for what the deployment
 > does and does not protect, including the findings accepted by design.
+>
+> [Before production](#before-production) lists what to change beyond these defaults, and
+> [Common failures](#common-failures) what to do when something does not match this guide.
 
 ## Why this exists
 
@@ -242,7 +245,9 @@ Three guards keep environments apart:
 - **Account.** Each environment records the account it was created in. A deploy, stage or
   destroy refuses when the shell's credentials resolve to another account, so `ENV=prod`
   run from a terminal holding dev credentials stops before anything is touched. The shell
-  still chooses the account (`AWS_PROFILE`); the environment only checks it.
+  still chooses the account (`AWS_PROFILE`); the environment only checks it, and every
+  command that changes the account then asks you to confirm that account (see
+  [Deployment Commands](#deployment-commands)).
 - **Network range.** A new environment proposes a VPC range none of your other saved
   environments uses (`172.20.0.0/16`, then `172.21.0.0/16`, ...). Environments that reach
   the same database need distinct ranges: a database VPC can route one agent range to only
@@ -284,9 +289,11 @@ export AWS_PROFILE=my-other-account
 make preflight            # prints: target account ✅ 111122223333 (profile my-other-account)
 ```
 
-`preflight` and every destructive command print the account they resolved, so you can confirm
-before committing 30 minutes to a deploy, or before a `destroy`. For a one-off without
-touching the shell: `make deploy AWS_PROFILE=<name>`.
+`preflight` prints the account it resolved, and every command that deploys, deletes or writes
+an environment's settings from the account prints the account, region, profile and stack and
+waits for you to type the account id before it runs (see
+[Deployment Commands](#deployment-commands)). For a one-off without touching the shell:
+`make deploy AWS_PROFILE=<name>`.
 
 Prompting happens when a setting is **missing or unusable**, not merely when the file is
 absent, so an inherited config with an empty or malformed email is caught rather than used.
@@ -305,6 +312,7 @@ Set `NONINTERACTIVE=1` whenever nothing can answer a question:
 
 ```bash
 export NONINTERACTIVE=1
+export CONFIRM_AWS_ACCOUNT=111122223333          # the account the credentials resolve to
 cp deploy.config.example deploy.ci.config     # then set INITIAL_ADMIN_EMAIL
 make deploy ENV=ci
 ```
@@ -312,12 +320,15 @@ make deploy ENV=ci
 Or supply the values on the command line and skip the file:
 
 ```bash
-NONINTERACTIVE=1 make deploy ENV=ci INITIAL_ADMIN_EMAIL=you@example.com
+NONINTERACTIVE=1 CONFIRM_AWS_ACCOUNT=111122223333 make deploy ENV=ci INITIAL_ADMIN_EMAIL=you@example.com
 ```
 
 `CI=1` is honoured identically, so most CI systems need nothing set. With the flag on, a
 missing setting is reported and the run exits non-zero, naming each one and printing a
-command that supplies it — rather than waiting at a prompt.
+command that supplies it — rather than waiting at a prompt. `CONFIRM_AWS_ACCOUNT` stands in
+for typing the account id at the confirmation the deploy targets ask for (the list is under
+[Deployment Commands](#deployment-commands)); without it an unattended run refuses before
+anything is staged, so every scripted caller of those targets sets it.
 
 Set it even when a terminal appears to be attached. The check that decides whether to
 prompt can only see whether a *terminal* exists, not whether a *person* does, and AI
@@ -330,8 +341,8 @@ derives from `RESOURCE_PREFIX`, and two installations can share an account as lo
 their prefixes differ:
 
 ```bash
-NONINTERACTIVE=1 make deploy ENV=acme RESOURCE_PREFIX=acme STACK_NAME=acme \
-                             INITIAL_ADMIN_EMAIL=you@example.com
+NONINTERACTIVE=1 CONFIRM_AWS_ACCOUNT=111122223333 make deploy ENV=acme \
+    RESOURCE_PREFIX=acme STACK_NAME=acme INITIAL_ADMIN_EMAIL=you@example.com
 ```
 
 ### Security, guardrails and capacity
@@ -655,6 +666,45 @@ make purge-orphans   # Remove resources a failed deploy left behind
 make destroy         # Delete the stack (asks for confirmation)
 ```
 
+The targets that confirm the account are `preflight`, `check-settings`, `config`, `deploy`,
+`deploy-all`, `stage`, `images`, `deploy-stack`, `deploy-spas`, `cognito-user`, `test-scan`,
+`purge-orphans` and `destroy`: everything that creates, changes or deletes something in the
+account, or writes an environment's settings from it (`tests/test_deploy_confirm.py` derives
+this set from the Makefile and keeps the list in step). Each first prints where it would land
+and stops until you confirm the account:
+
+```
+🎯 Target
+   account      111122223333
+   region       eu-west-1
+   credentials  profile my-account
+   stack        dbops
+   environment  uat
+
+   Type the account id to confirm, or press Enter to abort:
+```
+
+Typing the account id proceeds; anything else aborts with nothing run. A script or CI job
+confirms on the command line instead, and the value has to equal the account the
+credentials resolve to:
+
+```bash
+CONFIRM_AWS_ACCOUNT=111122223333 make deploy ENV=uat
+```
+
+With it unset and no terminal to ask, the command refuses and prints that line. With a
+different id, it refuses naming both. A command that runs further steps (`deploy`, `deploy-all`,
+`deploy-stack`, `preflight`) confirms once and passes the confirmed account to them:
+the report above is printed once, by the command you ran, and each step then resolves the
+account again, compares it with that id and prints one line (`✓ account … · region … · stack …`),
+so credentials that move to another account mid-run are refused by the step that notices.
+Reading settings back from the deployed stack and the live account (`configure.py --adopt`,
+which `deploy`, `deploy-stack`, `preflight` and `check-settings` run after the gate, and the
+defaults the `make config` walk offers) is bound to the confirmed account too: a stack or a
+live setting that answers from another account is refused, naming both ids, and the config
+file is left as it was. The read-only commands (`check`, `test`, `lock`, `outputs`, `logs`,
+`envs`, `help`) never ask.
+
 The four steps `deploy-all` runs, in order, if you need to repeat just one:
 
 ```bash
@@ -789,6 +839,10 @@ Prices are indicative list prices for us-east-1 as of 2 October 2026. AWS prices
 
 ## Troubleshooting
 
+[Common failures](#common-failures) lists, by the exact text you see, the fix for every
+failure the deploy tooling and the product already know about. The entries here are the ones
+that need more than a paragraph.
+
 **A deploy failed, and now every retry fails too.** Most stateful resources carry
 `DeletionPolicy: Retain` so that a teardown cannot destroy your data, but CloudFormation
 applies that when it rolls back a *failed create* as well. So the tables, buckets, secret and
@@ -812,28 +866,7 @@ If the account holds an installation you want to keep, deploy alongside it inste
 make deploy RESOURCE_PREFIX=myprefix STACK_NAME=myprefix
 ```
 
-**`Memory with name ... already exists`** or a similar `AlreadyExists`. An installation is
-already in the account under that prefix. Deploy under a different `RESOURCE_PREFIX`, or
-remove the old one.
-
-**The agent deploys but cannot answer.** Confirm Bedrock model access for Claude Haiku 5.5 is
-enabled in your region, then check `make logs`.
-
-**Credentials expired mid-deploy.** Refresh them and re-run `make deploy`; it is safe to
-repeat and will continue from the existing stack.
-
 ### Onboarding
-
-**"Access Denied" in the Admin Console.** The account is not in the `space-admins` group. Add
-it with `make cognito-user`, or change the group from the Users screen as an admin.
-
-**A secondary account is stuck on "Pending validation".** The role name does not match what
-you entered, or the trust policy is wrong. Compare the role in IAM against the values the
-wizard showed, then click **Validate access again**. Validation only runs when you ask it to.
-
-**Discovery finds no databases.** Confirm the database is PostgreSQL, is in a region you
-selected, and that *Validate access* succeeded first, since discovery relies on the Resource
-Explorer which that step enables. Then run it again.
 
 **A discovered database is not in the space's table.** Discovery only proposes. Open the
 **Databases** stage and click **Onboard** on it; a database joins a space only once an
@@ -881,8 +914,170 @@ switch account**. At least one database must also be **Ready**. The app refreshe
 once on its own when a newly granted space is missing; if it still says denied, sign out and
 back in.
 
+## Common failures
+
+What you see, and what to do about it. The quoted text is what the tooling and the product
+print, so you can search this section for it. Where an entry needs the longer story, it points
+at [Troubleshooting](#troubleshooting).
+
+### Deploying
+
+**`❌ Account 111122223333 is not confirmed, and this run cannot ask.`** The targets that
+change the account or write settings from it first print the account, region, credentials and
+stack they resolved and wait for the account id (the list is under
+[Deployment Commands](#deployment-commands)). This
+run had no terminal to ask on, or `NONINTERACTIVE=1` / `CI=1` was set, and
+`CONFIRM_AWS_ACCOUNT` was unset. Confirm on the command line with the id the message names:
+`CONFIRM_AWS_ACCOUNT=111122223333 make deploy`.
+
+**`❌ CONFIRM_AWS_ACCOUNT=111122223333, but profile my-account resolves to account 444455556666.`**
+The confirmation names one account and the credentials another, so nothing ran. Point the
+shell at the account you confirmed (`export AWS_PROFILE=<name>`), or confirm the one the
+credentials resolve to. The value has to equal the resolved account on every run; it cannot be
+set once to cover every account.
+
+**`❌ Environment 'uat' belongs to account 111122223333, but profile my-account resolves to account 444455556666.`**
+Each environment records the account it was created in and refuses any other. Switch the shell
+to that account's profile, or pick the environment that matches the credentials: `make envs`
+lists them with their accounts.
+
+**`❌ Profile my-account does not resolve to an AWS account. Nothing was run.`** The credentials
+are missing or expired. Refresh them and re-run. When credentials expire mid-deploy, refresh
+them and run `make deploy` again: it is safe to repeat and continues from the existing stack.
+
+**`Region eu-central-1 is not supported. This solution deploys to eu-west-1, us-east-1 only, because AgentCore VPC connectivity is limited to specific AZs per Region`**,
+reported by the VPC stack's `AZResolver` custom resource. AgentCore Runtime attaches to a VPC
+only in certain Availability Zones, which differ per Region and cannot be listed through an
+API, so `infrastructure/vpc.yaml` pins them for two Regions. Deploy to us-east-1 or eu-west-1
+(`AWS_REGION` in `deploy.<name>.config`, or `make config`), or add your Region's supported AZ
+ids to `SUPPORTED_AZ_IDS` as [Supported regions](#supported-regions) describes.
+
+**`make images` cannot reach the container runtime.** Docker prints `Cannot connect to the
+Docker daemon`; Finch and Podman report that their VM is not running. On macOS every runtime
+is a Linux VM that has to be started after each reboot. `make preflight` names the runtime it
+found and prints the start command for it:
+
+```
+   Container runtime.... ⚠  finch is installed but not responding
+                            it is most likely not started yet:
+      finch vm start    # after a reboot
+```
+
+**The image build fails with `exec format error`, or a task never starts after an image was
+built by hand.** Both images are `linux/arm64` (`deployment/build-images.sh` passes
+`--platform linux/arm64`), because the backend runs on AgentCore Runtime and the scan
+container on Fargate arm64. On an x86 host the build runs under emulation, which `make
+preflight` notes; `exec format error` inside a `RUN` step means the runtime has no arm64
+emulation. An image built without the platform flag is amd64 and is rejected when the task
+starts, not when it is built. Build with `make images`, from a runtime that can build arm64
+images.
+
+**`Memory with name ... already exists`**, or a similar `AlreadyExists`, during `make deploy`.
+An installation is already in the account under that prefix. Deploy under a different
+`RESOURCE_PREFIX` (`make deploy RESOURCE_PREFIX=myprefix STACK_NAME=myprefix`), or remove the
+old one.
+
+**`Validation failed with 9 error(s). Call DescribeEvents to retrieve the full list`** on the
+retry after a failed deploy. The retained tables, buckets, secret and agent memory block a
+fresh create; `make purge-orphans` removes them. See [Troubleshooting](#troubleshooting).
+
+### Signing in
+
+**"Access Denied" in the Admin Console.** The account is not in the `admins` or
+`space-admins` group; operators never use the Admin Console. Add the user with
+`make cognito-user`, or change the group from the Users screen as an admin.
+
 **No invite email.** Check spam first. Cognito sends from its default address unless you
 configured a verified SES sender, and those are easily filtered. Resend from the Users screen.
+
+**The browser console shows `blocked by CORS policy`, or sign-in ends in `redirect_mismatch`.**
+The API accepts browser calls only from the two CloudFront URLs the stack created (plus the
+`WebAppUrl` stack parameter when it is set), and Cognito registers only those as callback and
+logout URLs. Both happen when an app is served from any other origin: a copy on your own
+domain, or a local `npm run dev` pointed at a deployed API. Use the URLs `make outputs`
+prints. To serve from another origin, add it to the API's `AllowedCorsOrigins` (through
+`WebAppUrl` in `infrastructure/master.yaml`) and to `CallbackURLs` and `LogoutURLs` in
+`infrastructure/cognito.yaml`, then redeploy. For `make dev` the backend reads
+`ALLOWED_ORIGINS` and defaults to the Vite dev-server ports.
+
+### Connecting accounts and databases
+
+**A secondary account stays on "Pending validation"**, and *Validate access* reports
+`Account 444455556666: role '<prefix>-agent-<owner key>' not found or access denied. Create the role in that account first.`
+(The *Add* wizard checks the same thing as soon as the account id is typed, and says
+`No role this deployment can use was found in account 444455556666.`) The role is not there,
+has another name, or its trust policy does not admit this deployment. The trust policy has to
+trust IAM roles in the deployment account with `sts:ExternalId` set to the id of the admin
+who owns the space, so a role installed for another admin's spaces is refused. Run the command
+the wizard shows, with credentials for that account, then click **Validate access again**.
+Two variants name their own fix:
+
+- `… but its trust policy no longer accepts this deployment. In that account, re-apply the
+  trust policy with the command below` — the role exists and once worked; re-run the trust
+  policy command the wizard shows.
+- `This deployment may not assume <name>: its role can assume only roles named <prefix>-*.`
+  — a custom role name has to keep the `<prefix>-agent-` start.
+
+**Discovery finds no databases.** Confirm the database is PostgreSQL, is in a region you
+selected, and that *Validate access* succeeded first, since discovery relies on the Resource
+Explorer which that step enables. Then run it again.
+
+**A cluster is listed under "Not supported" with `Not supported yet: part of an Aurora Global Database`.**
+It has no **Onboard** button: a Global Database's writer moves between Regions on a
+switchover, which the network path and the host rule do not follow. Nothing to fix; see
+[Supported databases](#supported-databases). A cluster listed there with
+`Could not check for Aurora Global Database membership; retry discovery` is only
+unverified: run discovery again.
+
+**`This secret will be refused.`** in the wizard as soon as the ARN is pasted, or on Test or
+Onboard:
+`This secret is named '…', but this space's access role can only read secrets whose name starts with '<prefix>/<your admin id>/'.`
+A secret is usable only from the owner admin's folder; IAM would refuse any other name with an
+AccessDenied that never says why, so the wizard says it first. Create a new secret with the
+name Step 1 generates (copy the old value into it) and paste its ARN. The folder is per admin,
+so another admin's secret cannot be reused: onboard with your own. The rest of what the secret
+has to satisfy is under [Troubleshooting › Onboarding](#onboarding).
+
+**`This secret's host is <host>. Set it to <endpoint> (for Aurora, the cluster endpoint), or remove host from the secret.`**
+The secret's `host`, if present, has to be exactly the endpoint the wizard shows: for Aurora
+the cluster endpoint, never a reader or instance endpoint. Update the secret (the wizard's
+*Secret already exists? Update it instead* snippet writes the right `host`), or leave `host`
+out. An RDS read replica may use its primary's secret, whose `host` is the primary's endpoint.
+
+**The configuration log says `CIDR conflict: 10.0.0.0/16 already peered to vpc-… via pcx-…. Connecting over a Lattice resource endpoint instead.`**
+This is not a failure. Two database VPCs in the same region share an address range, so the
+second is reached over a VPC Lattice resource endpoint instead of a peering; across regions
+the log says the database's own address is routed through its own peering. What that means
+for readers, routes and repair is under [Troubleshooting › Onboarding](#onboarding).
+
+**A database shows Failed with `Peering reached terminal status 'failed'` in its configuration
+log.** The usual reason is that the database VPC's range overlaps the deployment VPC itself
+(`172.20.0.0/16` unless you changed `VPC_CIDR`), so EC2 refuses the peering; that topology is
+not supported ([Supported databases](#supported-databases)). A VPC's range cannot be changed in
+place. Deploy a second environment with a range the database VPC does not use (`make deploy
+ENV=<name>` proposes one none of your saved environments has; `VPC_CIDR` and the four subnets
+live in `deploy.<name>.config`) and onboard the database there.
+
+### Using the agent
+
+**The runtime is `READY`, but chat answers `Error: HTTP error! status: 5xx` or nothing arrives
+before the request gives up.** `READY` only means the container started and answers `/ping`,
+which tests nothing an answer needs. Check `make logs` first. The two causes the deployment
+knows about:
+
+- *Model access.* Bedrock model access for the model in `AGENT_MODEL_ID` (Claude Haiku 5.5
+  by default) is not enabled in the deployment Region. Enable it under *Bedrock → Model
+  access*; the agent deploys without it and fails on the first model call.
+- *The runtime cannot reach AWS.* It runs in VPC mode in the private subnets, so every call
+  it makes (Bedrock, Secrets Manager, DynamoDB, S3, STS, CloudWatch Logs) goes through the
+  interface and gateway endpoints in `infrastructure/vpc.yaml` or through the NAT gateway. A
+  VPC changed afterwards (an endpoint or the NAT route removed, the endpoint security group no
+  longer allowing 443 from the VPC range) leaves the runtime `READY` while each call hangs
+  until its timeout. Restore the template's VPC, or redeploy it with `make deploy-stack`.
+
+**"Not an operator of this space" in the Operator App.** Operator access is granted per
+space, for admins too; see [Troubleshooting › Onboarding](#onboarding) for the usual cause
+(the browser is still signed in as another account).
 
 ## Project Structure
 
@@ -1106,6 +1301,120 @@ and publish from: scan the image and fail the build on a threshold, sign it (for
 with cosign) and verify the signature at deploy, and emit an SBOM alongside it. If you run
 this in production next to real databases, wiring those into your release pipeline is the
 recommended next step.
+
+## Before production
+
+This repository is sample code: deployable and maintained, provided as-is under the Apache-2.0
+licence, for learning and evaluation (the note at the top of this file and
+[SECURITY.md](SECURITY.md)). Its defaults are the recommended posture for a trial that reads
+real databases, not a production baseline. Running it in production is your decision, made
+after your own security testing and with your security and legal teams' requirements applied.
+The list below is what a deployment leaves to you: the default, what to change and where. The
+reasoning behind each default is under [Where to harden further](#where-to-harden-further) and
+in the [security model](docs/ARCHITECTURE.md#security-model).
+
+**Rotate the read-only database credentials yourself.** The deployment creates no secret and
+configures no Secrets Manager rotation: every `dbops_ro` secret is created by you with the
+wizard's command, in the database's account, and nothing changes its password afterwards. To
+rotate by hand, run the wizard's Step 1 SQL again as the master user (it runs
+`ALTER ROLE dbops_ro … PASSWORD` when the role exists) and store the new password with the
+*Secret already exists? Update it instead* snippet (`aws secretsmanager put-secret-value`).
+The agent, the collector and the scans cache a secret for `SECRETS_CACHE_TTL` seconds (300),
+so the new password is in use within five minutes with no redeploy. For automatic rotation,
+attach a Secrets Manager rotation function to each secret in its own account; the secret
+already holds the keys the single-user PostgreSQL rotation function expects (`engine`,
+`host`, `username`, `password`, `port`, `dbname`), and the function has to reach the
+database. Keep the secret's name and its `host` as the wizard set them: both are checked on
+every connection.
+
+**Sign-in: decide on threat protection, token lifetime and your identity provider.** The user
+pool already requires TOTP MFA for every user, a 12-character password with all four
+character classes, admin-only user creation, and a per-IP sign-in rate limit from a WAF web
+ACL on the pool itself (`AuthRateLimitPerIp`, default 1000 attempts per five minutes, in
+`infrastructure/cognito.yaml`); access and id tokens last 60 minutes. What remains yours:
+`ENABLE_COGNITO_THREAT_PROTECTION` (default `false`; `true` moves the pool to the Cognito Plus
+tier, billed per monthly active user, for compromised-credential detection and adaptive
+authentication) and `REFRESH_TOKEN_VALIDITY_DAYS` (default `7`; shorter bounds a stolen
+refresh token), both in `deploy.<name>.config`. Federation to your own SAML or OIDC provider
+is not wired up, and sign-in uses `USER_PASSWORD_AUTH` over TLS rather than SRP; both are
+explained under [Where to harden further](#where-to-harden-further).
+
+**Keep the WAF on, or confirm your own fronts the apps.** `ENABLE_WAF` (default `true`) puts
+an AWS WAF web ACL in front of both CloudFront distributions, the only public entry points
+for the two web apps; outside us-east-1 the deploy creates them in a small
+`<stack>-edge-<region>` stack. Set it `false` only when an organisation-level WAF already
+fronts them. The AgentCore data plane the browser streams to is behind neither the WAF nor
+API Gateway: what bounds it is Cognito, the per-caller rate limit (`RATE_LIMIT_PER_MINUTE`,
+retunable in Settings › Security) and the account's Bedrock quotas.
+
+**Settle log retention and where the audit trail goes.** `ENABLE_CLOUDTRAIL` (default `true`)
+creates a single-Region trail for this deployment with log-file validation, delivered to
+`<prefix>-cloudtrail-<account>-<region>`, a bucket that is retained on teardown. Set it
+`false` when an organisation trail already covers the account. `LOG_RETENTION_DAYS` (default
+`90`) is the expiry of the VPC flow logs, the API Gateway access log, the log-archive bucket
+and the CloudTrail bucket. Fixed in the templates: the API task's log group keeps 14 days
+(`infrastructure/api.yaml`), the scan container's 30 (`backend/template.yaml`), the reports
+bucket 365 (`infrastructure/storage.yaml`). The agent runtime's and the Lambda functions'
+log groups are created by their services with no expiry; set one in CloudWatch if that
+matters to you. Nothing ships logs off the account; subscribe your log platform to the log
+groups if it needs them.
+
+**Set the audit retention floor before the first admin action.** `AUDIT_VAULT` (default `on`)
+writes every privileged admin-console action once to an S3 bucket with Object Lock in
+COMPLIANCE mode. `AUDIT_RETENTION_DAYS` (default `365`, 1 to 3653) is the floor nothing at
+runtime can go below; a record's lock is never shortened afterwards, so a bucket holding
+records cannot be deleted before its newest lock ends (the teardown says how long). Choose the
+floor your evidence window needs before the first record: a super admin can only raise it, for
+new records, in Settings › Audit. Turn the vault `off` for trial stacks only.
+
+**Encrypt the API Gateway to load balancer hop if your rules require it.** The internal load
+balancer listens on HTTP. The hop stays inside your VPC behind a VPC Link, but it is
+plaintext. [Encrypting the API Gateway to load balancer hop](#encrypting-the-api-gateway-to-load-balancer-hop)
+is the procedure: your ACM certificate, a private hosted zone, the HTTPS listener and
+`TlsConfig.ServerNameToVerify`. The CloudFront distributions use the default certificate,
+whose minimum TLS version cannot be raised without a custom domain.
+
+**Encryption at rest uses AWS-owned and AWS-managed keys.** The DynamoDB tables use the
+`aws/dynamodb` key, the notification topic `aws/sns`, the queues SQS-managed encryption and
+the buckets SSE-S3; no resource uses a customer-managed key. If you need your own key policy,
+rotation schedule or per-request key audit in CloudTrail, add a CMK per resource in
+`infrastructure/storage.yaml` and the other templates; nothing in the application depends on
+which key is used.
+
+**Add deletion protection to the state you cannot recreate.** The registries and the
+deep-scan history (DynamoDB), the ECR repositories, and the artifacts, log, reports and
+CloudTrail buckets carry `DeletionPolicy: Retain`, so a stack delete or a failed create
+leaves them in place, and every retained table has point-in-time recovery on. Nothing stops a
+direct API call: no table sets `DeletionProtectionEnabled`, the Cognito user pool has no
+`DeletionProtection` and is deleted with the stack (its users, groups and MFA enrolments with
+it), and the Tier 1 metrics table is deleted outright. For a long-lived installation set
+`DeletionProtectionEnabled: true` on the tables in `infrastructure/storage.yaml` and
+`DeletionProtection: ACTIVE` on the pool in `infrastructure/cognito.yaml`, and keep a record of
+the pool's users outside Cognito, since a deleted pool cannot be restored. `make destroy` and
+`make purge-orphans` already refuse to run without a typed confirmation.
+
+**Know the Region and model limits.** The deployment runs in us-east-1 or eu-west-1 only
+([Supported regions](#supported-regions)); AgentCore web search (`ENABLE_WEB_SEARCH`) exists
+in us-east-1, eu-west-1 and ap-northeast-1 and is skipped elsewhere. `AGENT_MODEL_ID` (Claude
+Haiku 5.5 on the Region's inference profile by default) must have model access enabled in the
+deployment Region, and the account's Bedrock quotas are the final ceiling on how much the
+agents can do at once: request increases before putting many operators on one installation.
+Which models each layer may use is set by a super admin in the admin console.
+
+**Set the budget to your number and give it an address.** `BUDGET_LIMIT_AMOUNT` (default
+`100`, in US dollars a month) creates an account-wide cost budget that emails
+`NOTIFICATION_EMAIL` at 80% and 100%. It is alert-only and never stops anything, and with no
+notification email nobody is told. A super admin changes the amount in Settings › Security,
+and a redeploy keeps the live value. What scales with use is in
+[Indicative costs](#indicative-costs): interface endpoints and the NAT gateway are fixed,
+custom metrics and alarms grow with members, Lattice resource endpoints with the databases on
+that path, and model tokens with questions and investigations.
+
+**Build and publish from a pipeline.** The images are built on the deployer's machine by
+`make images`, with base images pinned by digest, hashed Python locks and immutable ECR tags,
+but no vulnerability-scan gate, image signing or software bill of materials, because the
+repository has no pipeline of its own. Put those in the pipeline you release from; the detail
+is under [Where to harden further](#where-to-harden-further).
 
 ## License
 

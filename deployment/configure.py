@@ -253,38 +253,120 @@ def list_envs() -> int:
     return 0
 
 
-def check_account() -> int:
-    """Refuse when the shell's credentials are for a different account than this
-    environment was created in. Records the account on first use.
+# The variable a caller sets to confirm the account a mutating make target may touch. It
+# has to equal the account the shell's credentials resolve to on this run; nothing else is
+# accepted, so it cannot be set once to a value that then applies to another account.
+CONFIRM_VAR = "CONFIRM_AWS_ACCOUNT"
+# Set beside CONFIRM_VAR by a make recipe that hands the id its own gate accepted to the
+# steps it runs (the Makefile's CONFIRMED_ENV). The receiving gate checks exactly the same
+# things and prints one line instead of the report the operator has already read.
+HANDED_DOWN_VAR = "CONFIRM_AWS_ACCOUNT_HANDED_DOWN"
 
-    The shell still decides the account (AWS_PROFILE); this only catches a mismatch -
-    ENV=prod run from a terminal holding dev credentials would otherwise stage into,
-    push images to, or deploy over the wrong account."""
-    if not CONFIG.exists():
-        return 0
-    lines = CONFIG.read_text(encoding="utf-8").splitlines()
+
+def say(*parts: str) -> None:
+    """The gate's report and refusals go to stderr: stdout carries only the confirmed
+    account id, so a make recipe can capture it with $(...) and hand it down."""
+    print(*parts, file=sys.stderr)
+
+
+def confirm_account() -> int:
+    """The gate in front of every make target that changes the account or writes an
+    environment's settings from it (the Makefile names them): say where the target would
+    land, then refuse unless the caller confirms that account.
+
+    The shell decides the account (AWS_PROFILE); this never chooses one. It resolves the
+    account through STS, prints account, region, credentials source and stack, refuses
+    credentials for any account other than the one the environment was created in, and
+    then needs the account id back: from CONFIRM_AWS_ACCOUNT when it is set (scripts, CI),
+    otherwise typed at the prompt when stdin is a terminal and prompting is not
+    suppressed. With neither, nothing runs. An environment's account is recorded on its
+    first confirmed run.
+
+    On success the confirmed id is the only line on stdout; everything else goes to
+    stderr. A caller that passes CONFIRM_AWS_ACCOUNT_HANDED_DOWN=1 beside the id (a step a
+    confirmed recipe runs) gets one line in place of the report; the account is still
+    resolved and compared, so credentials that moved to another account are refused."""
+    lines = CONFIG.read_text(encoding="utf-8").splitlines() if CONFIG.exists() else []
     values = parse(lines)
     profile = os.environ.get("AWS_PROFILE", "").strip()
+    src = f"profile {profile}" if profile else "the default credential chain"
+    region = os.environ.get("AWS_REGION", "").strip() or values.get("AWS_REGION", "").strip() or "us-east-1"
+    stack = (os.environ.get("STACK_NAME", "").strip() or values.get("STACK_NAME", "").strip()
+             or values.get("RESOURCE_PREFIX", "").strip() or "dbops")
+    label = env_of(CONFIG) or CONFIG.name
+
     actual = account_for(profile)
     if not actual:
-        return 0   # no usable credentials: the steps that follow report that themselves
+        say("")
+        say(f"❌ {src[0].upper()}{src[1:]} does not resolve to an AWS account. Nothing was run.")
+        say("   Point this terminal at one (export AWS_PROFILE=<name>, or aws configure)")
+        say("   and re-run.")
+        return 1
+
+    confirmed = os.environ.get(CONFIRM_VAR, "").strip()
+    handed_down = bool(confirmed) and os.environ.get(HANDED_DOWN_VAR, "") == "1"
+    if handed_down and confirmed == actual:
+        say(f"   ✓ account {actual} · region {region} · stack {stack} (confirmed)")
+    else:
+        say("")
+        say("🎯 Target")
+        say(f"   account      {actual}")
+        say(f"   region       {region}")
+        say(f"   credentials  {src}")
+        say(f"   stack        {stack}")
+        say(f"   environment  {label}")
+
     pinned = (values.get("ACCOUNT_ID") or "").strip()
-    if not pinned:
+    if pinned and pinned != actual:
+        say("")
+        say(f"❌ Environment '{label}' belongs to account {pinned}, but {src}")
+        say(f"   resolves to account {actual}. Nothing was run.")
+        say("")
+        say("   Point this terminal at the right account (export AWS_PROFILE=<name>), or")
+        say(f"   pick the environment for {actual}: make envs")
+        return 1
+
+    if confirmed:
+        if confirmed != actual:
+            say("")
+            say(f"❌ {CONFIRM_VAR}={confirmed}, but {src} resolves to account {actual}.")
+            say("   Nothing was run.")
+            say("")
+            say(f"   Either point this terminal at {confirmed} (export AWS_PROFILE=<name>), or")
+            say(f"   confirm the account the credentials resolve to: {CONFIRM_VAR}={actual}")
+            return 1
+        if not handed_down:
+            say(f"   confirmed    {CONFIRM_VAR}={confirmed}")
+    elif interactive():
+        say("")
+        sys.stderr.write("   Type the account id to confirm, or press Enter to abort: ")
+        sys.stderr.flush()
+        typed = sys.stdin.readline().strip()
+        if typed != actual:
+            say("")
+            if typed:
+                say(f"❌ '{typed}' is not the account the credentials resolve to ({actual}).")
+            else:
+                say("❌ Not confirmed.")
+            say("   Aborted. Nothing was run.")
+            return 1
+    else:
+        say("")
+        say(f"❌ Account {actual} is not confirmed, and this run cannot ask.")
+        say("   (no terminal, or --non-interactive / CI / NONINTERACTIVE is set)")
+        say("   Nothing was run.")
+        say("")
+        say(f"   Confirm the account on the command line:  {CONFIRM_VAR}={actual} make <target>")
+        say("   or run from a terminal and type it when asked.")
+        return 1
+
+    if CONFIG.exists() and not pinned:
         values["ACCOUNT_ID"] = actual
         write_back(lines, values)
-        print(f"   {CONFIG.name}: this environment is now pinned to account {actual}.")
-        return 0
-    if pinned == actual:
-        return 0
-    label = env_of(CONFIG) or CONFIG.name
-    src = f"profile {profile}" if profile else "the default credential chain"
-    print("", file=sys.stderr)
-    print(f"❌ Environment '{label}' belongs to account {pinned}, but {src}", file=sys.stderr)
-    print(f"   resolves to account {actual}. Nothing was run.", file=sys.stderr)
-    print("", file=sys.stderr)
-    print("   Point this terminal at the right account (export AWS_PROFILE=<name>), or", file=sys.stderr)
-    print(f"   pick the environment for {actual}: make envs", file=sys.stderr)
-    return 1
+        say(f"   {CONFIG.name}: this environment is now pinned to account {actual}.")
+    say("")
+    print(actual)
+    return 0
 
 
 def aws(*args: str) -> str:
@@ -319,16 +401,62 @@ def account_for(profile: str) -> str:
     return "" if acct in ("", "None") else acct
 
 
-def deployed_parameters(stack: str, region: str, profile: str) -> dict:
+class AccountDrift(Exception):
+    """A live AWS answer came from an account other than the one the operator confirmed.
+    Carries (confirmed, actual, what was being read)."""
+
+    def __init__(self, confirmed: str, actual: str, what: str):
+        super().__init__(f"{what}: confirmed account {confirmed}, live account {actual}")
+        self.confirmed, self.actual, self.what = confirmed, actual, what
+
+
+def bound_to(confirmed: str, profile: str, when: str) -> None:
+    """Raise AccountDrift unless the credentials resolve to ``confirmed`` right now.
+
+    The live-setting readers (the cost budget, the model default) carry no account of
+    their own in what they return, so a read is bound to the confirmed account by checking
+    the credentials immediately before it and again immediately before its value is
+    written. With no confirmed id (a direct run outside the Makefile) nothing is checked.
+    """
+    if not confirmed:
+        return
+    actual = account_for(profile)
+    if actual != confirmed:
+        raise AccountDrift(confirmed, actual or "unknown", f"the live settings ({when})")
+
+
+def refuse_drift(drift: "AccountDrift") -> int:
+    """Print the refusal for a live answer from another account; the config file was not
+    changed. Returns the exit status."""
+    print("", file=sys.stderr)
+    print(f"❌ {CONFIRM_VAR}={drift.confirmed}, but {drift.what} answered from account "
+          f"{drift.actual}.", file=sys.stderr)
+    print(f"   {CONFIG.name} was not changed. Nothing was run.", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("   The credentials moved to another account after the confirmation. Point this",
+          file=sys.stderr)
+    print(f"   terminal at {drift.confirmed} (export AWS_PROFILE=<name>) and re-run.",
+          file=sys.stderr)
+    return 1
+
+
+_STACK_ID_ACCOUNT = re.compile(r"^arn:aws[\w-]*:cloudformation:[^:]*:(\d{12}):stack/")
+
+
+def deployed_parameters(stack: str, region: str, profile: str, confirmed: str = "") -> dict:
     """Parameter values of an existing stack, keyed by config key. {} if no stack.
 
     This is what makes updating a deployment work without re-supplying anything: the
     values were already given once, and CloudFormation kept them. Without it, a lost
     or fresh deploy.config turns an update into an interrogation - and worse, a blank
     answer would be passed as an empty override and overwrite what is deployed.
+
+    With ``confirmed`` (the account id the operator confirmed at the gate), the stack's
+    own id is checked: its ARN names the account the answer came from, and an answer from
+    any other account raises AccountDrift instead of being returned.
     """
     args = ["cloudformation", "describe-stacks", "--stack-name", stack,
-            "--query", "Stacks[0].Parameters", "--output", "json"]
+            "--query", "Stacks[0].{StackId: StackId, Parameters: Parameters}", "--output", "json"]
     if region:
         args += ["--region", region]
     if profile:
@@ -337,9 +465,17 @@ def deployed_parameters(stack: str, region: str, profile: str) -> dict:
     if not raw:
         return {}
     try:
-        params = json.loads(raw) or []
+        answer = json.loads(raw) or {}
     except (json.JSONDecodeError, TypeError):
         return {}
+    if not isinstance(answer, dict):
+        return {}
+    if confirmed:
+        m = _STACK_ID_ACCOUNT.match(answer.get("StackId") or "")
+        actual = m.group(1) if m else ""
+        if actual != confirmed:
+            raise AccountDrift(confirmed, actual or "unknown", f"the deployed stack '{stack}'")
+    params = answer.get("Parameters") or []
 
     mapping = dict(CFN_TO_CONFIG)
     mapping.update({spec["cfn"]: key for key, spec in TEMPLATE_SETTINGS.items()})
@@ -353,19 +489,22 @@ def deployed_parameters(stack: str, region: str, profile: str) -> dict:
     return found
 
 
-def adopt(values: dict, lines: list, quiet: bool = False) -> list:
+def adopt(values: dict, lines: list, quiet: bool = False, confirmed: str = "") -> list:
     """Fill blank settings from the deployed stack. Returns the keys adopted.
 
     Only fills what is missing, so anything already in deploy.config - or overridden on
     the command line - still wins. Existing values are never overwritten from the stack,
     because a local edit is the operator saying what they want to change.
+
+    With ``confirmed``, nothing is written unless the stack the values came from lives in
+    that account (``deployed_parameters`` raises AccountDrift otherwise, before any write).
     """
     stack = values.get("STACK_NAME") or values.get("RESOURCE_PREFIX") or "dbops"
     region = values.get("AWS_REGION") or os.environ.get("AWS_REGION", "us-east-1")
     # The shell decides the account - deploy.config holds no profile. See the Makefile.
     profile = os.environ.get("AWS_PROFILE", "")
 
-    deployed = deployed_parameters(stack, region, profile)
+    deployed = deployed_parameters(stack, region, profile, confirmed=confirmed)
     if not deployed:
         return []
 
@@ -384,38 +523,59 @@ def adopt(values: dict, lines: list, quiet: bool = False) -> list:
     return adopted
 
 
-def reconcile_live_defaults(values: dict, lines: list, quiet: bool = False) -> list:
+def reconcile_live_defaults(values: dict, lines: list, quiet: bool = False, confirmed: str = "") -> list:
     """Refresh settings whose source of truth is a live AWS resource from that value.
 
     Unlike adopt (which only fills blanks off the deployed stack), this deliberately
     overwrites the stored value for settings carrying a `live_default` — the cost budget
     a super admin edits in the console. Without it, a non-interactive redeploy would pass
     the stale deploy.config amount and reset the budget the admin had changed.
+
+    With ``confirmed``, the credentials are checked against that account immediately
+    before the live values are read and again immediately before they are written; a
+    different answer at either point raises AccountDrift and nothing is written. The live
+    readers carry no account of their own in what they return, so this bracket is what
+    binds them to the confirmed account.
     """
-    changed = []
+    profile = os.environ.get("AWS_PROFILE", "").strip()
+
+    bound_to(confirmed, profile, "before reading")
+    fresh = {}
     for key, spec in TEMPLATE_SETTINGS.items():
         fn = spec.get("live_default")
         if not fn:
             continue
         live = fn(values)
         if live and live != (values.get(key) or "").strip():
-            values[key] = live
-            changed.append(key)
-    if changed:
+            fresh[key] = live
+    if fresh:
+        bound_to(confirmed, profile, "before writing")
+        values.update(fresh)
         write_back(lines, values)
         if not quiet:
-            for key in changed:
+            for key in fresh:
                 print(f"   Reconciled {key} from the live account: {values[key]}")
-    return changed
+    return list(fresh)
 
 
 # ── validators ───────────────────────────────────────────────────────────────
+# Each validator carries the type `--schema` reports for the settings it checks
+# (`fn.schema`), so the schema is read from the same objects that do the validating.
+def typed(**schema):
+    def mark(fn):
+        fn.schema = schema
+        return fn
+    return mark
+
+
+@typed(type="email")
 def valid_email(v: str) -> str:
     if not EMAIL_RE.match(v):
         return "that does not look like an email address"
     return ""
 
 
+@typed(type="string", pattern=PREFIX_RE.pattern)
 def valid_prefix(v: str) -> str:
     if not PREFIX_RE.match(v):
         return ("must be 2-21 characters, lowercase letters, digits and hyphens, "
@@ -423,12 +583,17 @@ def valid_prefix(v: str) -> str:
     return ""
 
 
+REGION_RE = re.compile(r"^[a-z]{2}-[a-z]+-\d$")
+
+
+@typed(type="region", pattern=REGION_RE.pattern)
 def valid_region(v: str) -> str:
-    if not re.match(r"^[a-z]{2}-[a-z]+-\d$", v):
+    if not REGION_RE.match(v):
         return "does not look like an AWS region, e.g. us-east-1"
     return ""
 
 
+@typed(type="email")
 def valid_optional_email(v: str) -> str:
     if v and not EMAIL_RE.match(v):
         return "that does not look like an email address (leave empty to skip)"
@@ -452,7 +617,7 @@ def valid_cidr(min_prefix: int = 16, max_prefix: int = 24):
         if not net.is_private:
             return "must be a private range (RFC 1918): 10/8, 172.16/12 or 192.168/16"
         return ""
-    return check
+    return typed(type="cidr", min_prefix=min_prefix, max_prefix=max_prefix)(check)
 
 
 def subnets_inside_vpc(values: dict) -> list:
@@ -540,13 +705,24 @@ SETTINGS = {
 # Settings the deploy cannot proceed without. Checked by --verify.
 MANDATORY = [k for k, (_, req, _) in SETTINGS.items() if req]
 
+# Settings that are recorded, never asked for. confirm_account and the walk write
+# ACCOUNT_ID on an environment's first confirmed run and refuse credentials for any
+# other account.
+RECORDED_SETTINGS = {
+    "ACCOUNT_ID": {
+        "prompt": "The account this environment was created in, recorded on its first run",
+        "type": "string",
+        "pattern": r"^\d{12}$",
+    },
+}
+
 
 def one_of(*allowed):
     def check(v: str) -> str:
         if v not in allowed:
             return f"must be one of: {', '.join(allowed)}"
         return ""
-    return check
+    return typed(type="bool" if list(allowed) == BOOL else "enum", choices=list(allowed))(check)
 
 
 def number_between(low: float, high: float):
@@ -558,7 +734,7 @@ def number_between(low: float, high: float):
         if not low <= n <= high:
             return f"must be between {low} and {high}"
         return ""
-    return check
+    return typed(type="number", minimum=low, maximum=high)(check)
 
 
 def whole_number_between(low: int, high: int):
@@ -573,9 +749,10 @@ def whole_number_between(low: int, high: int):
         if not float(v).is_integer():
             return "must be a whole number"
         return ""
-    return check
+    return typed(type="integer", minimum=low, maximum=high)(check)
 
 
+@typed(type="port_range", pattern=r"^\d{1,5}-\d{1,5}$")
 def valid_port_range(v: str) -> str:
     """`from-to`, both TCP ports (1-65535), from <= to. 5432-5432 is a single port."""
     m = re.fullmatch(r"(\d{1,5})-(\d{1,5})", (v or "").strip())
@@ -589,6 +766,7 @@ def valid_port_range(v: str) -> str:
     return ""
 
 
+@typed(type="string")
 def valid_model_id(v: str) -> str:
     if not v or " " in v:
         return "must be a Bedrock model ID, e.g. global.anthropic.claude-haiku-5-5"
@@ -1329,16 +1507,64 @@ def report_optional(values: dict) -> int:
     return 0
 
 
+def _validator_schema(validator, choices=None) -> dict:
+    """The type fields of one setting: its validator's `schema`, a string when it has none,
+    and the setting's own choices when it lists them."""
+    schema = dict(getattr(validator, "schema", None) or {"type": "string"})
+    if choices:
+        schema["choices"] = list(choices)
+        if schema["type"] == "string":
+            schema["type"] = "bool" if list(choices) == BOOL else "enum"
+    return schema
+
+
+def schema() -> dict:
+    """Every deployment setting, keyed by name, as `--schema` prints it.
+
+    Built from SETTINGS, RECORDED_SETTINGS and TEMPLATE_SETTINGS, the tables the walk and
+    --verify use. A SETTINGS key has no default of its own: the first run seeds it from
+    deploy.config.example, so that file's value is its default. `live` marks a setting
+    whose value a deploy reads back from the running stack (a console edit wins), and
+    `regions` the Regions a feature can be deployed in."""
+    example = parse(EXAMPLE.read_text(encoding="utf-8").splitlines()) if EXAMPLE.exists() else {}
+    out = {}
+    for key, (prompt, mandatory, validator) in SETTINGS.items():
+        out[key] = {"name": key, "group": "core", **_validator_schema(validator),
+                    "default": example.get(key, ""), "required": mandatory,
+                    "description": prompt, "note": "", "cfn": None, "live": False}
+    for key, spec in RECORDED_SETTINGS.items():
+        out[key] = {"name": key, "group": "recorded",
+                    **{k: v for k, v in spec.items() if k != "prompt"},
+                    "default": "", "required": False, "description": spec["prompt"],
+                    "note": "", "cfn": None, "live": False}
+    for key, spec in TEMPLATE_SETTINGS.items():
+        out[key] = {"name": key, "group": "network" if key in NETWORK_SETTINGS else "template",
+                    **_validator_schema(spec.get("validator"), spec.get("choices")),
+                    "default": spec["default"], "required": False,
+                    "description": spec["prompt"], "note": spec.get("note", ""),
+                    "cfn": spec["cfn"], "live": "live_default" in spec}
+        if key in REGION_LIMITED:
+            regions, why = REGION_LIMITED[key]
+            out[key]["regions"] = sorted(regions)
+            out[key]["note"] = "; ".join(n for n in (out[key]["note"], why) if n)
+    return out
+
+
 def main() -> int:
     args = sys.argv[1:]
+
+    # Machine-readable description of every setting: no config file, no AWS call.
+    if "--schema" in args:
+        print(json.dumps(schema(), indent=2))
+        return 0
 
     # Environments (see "environments" at the top).
     if "--choose-env" in args:
         return choose_env()
     if "--envs" in args:
         return list_envs()
-    if "--check-account" in args:
-        return check_account()
+    if "--confirm-account" in args:
+        return confirm_account()
 
     # Exposed so the Makefile asks yes/no questions through the same code path rather
     # than reimplementing the answer matching in shell.
@@ -1352,13 +1578,19 @@ def main() -> int:
     # Adopt the deployed stack's settings into any blanks, then carry on. Run before
     # both the settings check and the deploy, so updating an existing stack needs no
     # input at all - the answers were given once and CloudFormation still has them.
+    # Under a confirmed gate (CONFIRM_AWS_ACCOUNT set by the Makefile from the id the
+    # operator confirmed) every live answer is bound to that account before it is written.
     if "--adopt" in args:
+        confirmed = os.environ.get(CONFIRM_VAR, "").strip()
         lines = read_lines()
         values = parse(lines)
-        adopt(values, lines, quiet="--quiet" in args)
-        # Non-interactive deploys skip the walk, so converge live_default settings here
-        # too — otherwise a redeploy would reset a console-edited budget to a stale value.
-        reconcile_live_defaults(values, lines, quiet="--quiet" in args)
+        try:
+            adopt(values, lines, quiet="--quiet" in args, confirmed=confirmed)
+            # Non-interactive deploys skip the walk, so converge live_default settings here
+            # too — otherwise a redeploy would reset a console-edited budget to a stale value.
+            reconcile_live_defaults(values, lines, quiet="--quiet" in args, confirmed=confirmed)
+        except AccountDrift as drift:
+            return refuse_drift(drift)
         return 0
 
     if "--verify" in args:
@@ -1385,12 +1617,18 @@ def main() -> int:
     # credential chain, exactly as it does for the aws CLI. Nothing is written here, so
     # there is no stored value that could contradict the shell on a later command. The
     # account is still resolved up front because the default bucket name embeds it.
+    # Under the Makefile's gate (CONFIRM_AWS_ACCOUNT set from the id it accepted) every
+    # live answer the walk offers as a default - the deployed stack's values, the live
+    # settings - is bound to that account, as for the adopt a deploy runs.
     profile = os.environ.get("AWS_PROFILE", "").strip()
+    confirmed = os.environ.get(CONFIRM_VAR, "").strip()
     source = f"profile {profile}" if profile else "default credential chain"
     account = account_for(profile)
     label = env_of(CONFIG)
     if label:
         print(f"   Environment '{label}' ({CONFIG.name}).")
+    if confirmed and account != confirmed:
+        return refuse_drift(AccountDrift(confirmed, account or "unknown", "the credentials"))
     pinned = (values.get("ACCOUNT_ID") or "").strip()
     if account and pinned and pinned != account:
         print("", file=sys.stderr)
@@ -1415,8 +1653,12 @@ def main() -> int:
     print("")
 
     # Now that the profile is known, offer the deployed stack's values as defaults, so
-    # an update starts from what is running rather than from an empty file.
-    adopt(values, lines)
+    # an update starts from what is running rather than from an empty file. A stack in
+    # another account than the confirmed one is refused before anything is written.
+    try:
+        adopt(values, lines, confirmed=confirmed)
+    except AccountDrift as drift:
+        return refuse_drift(drift)
 
     for key, (prompt, mandatory, validator) in SETTINGS.items():
         current = values.get(key, "")
@@ -1448,6 +1690,12 @@ def main() -> int:
     print("   off here if your account already covers them.")
     review = confirm("Review those too?")
 
+    # The live defaults below are read from the account; the bracket around the reads and
+    # the write binds them to the confirmed account (see reconcile_live_defaults).
+    try:
+        bound_to(confirmed, profile, "before reading")
+    except AccountDrift as drift:
+        return refuse_drift(drift)
     for key, spec in OPTIONAL_SETTINGS.items():
         # A live_default setting takes its default from the account (e.g. the cost budget
         # a super admin edited), so a redeploy converges to that rather than a stale value.
@@ -1521,6 +1769,10 @@ def main() -> int:
         print("      Fine unless both will reach the same database; a database VPC can route")
         print("      one agent range to only one peering.")
 
+    try:
+        bound_to(confirmed, profile, "before writing")
+    except AccountDrift as drift:
+        return refuse_drift(drift)
     write_back(lines, values)
     print("")
     print(f"✅ Saved to {CONFIG.name}")

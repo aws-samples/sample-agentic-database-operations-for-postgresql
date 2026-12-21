@@ -22,6 +22,9 @@ const CORS = {
   'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
 }
 
+// How often `eventually` re-checks the page and ticks the fake.
+export const EVENTUALLY_POLL_MS = 200
+
 export class StepFailure extends Error {
   constructor(message, rule = null) { super(rule ? `[rule ${rule}: ${RULE_TITLES[rule] || ''}] ${message}` : message); this.rule = rule }
 }
@@ -123,6 +126,7 @@ export class Harness {
     }
     const unhandled = this.fake.unhandled.splice(0)
     if (unhandled.length) { rec.ok = false; rec.problems.push(`the fake backend does not implement: ${[...new Set(unhandled)].join(', ')} (add it to tests/golden/fake_api.mjs)`) }
+    for (const s of this.fake.stuck.splice(0)) { rec.ok = false; rec.problems.push(`a background transition was never read by the page: ${s}`) }
     rec.ms = Date.now() - started
     this.log(`    ${rec.ok ? 'ok  ' : 'FAIL'} ${name} (${rec.ms} ms)`)
     for (const p of rec.problems) this.log(p.split('\n').map(l => `         ${l}`).join('\n'))
@@ -132,13 +136,29 @@ export class Harness {
 
   // Waits (without touching the page) until `fn` returns truthy. A timeout names the
   // rule: the state was supposed to appear on its own (rule 15) unless told otherwise.
-  async eventually(fn, { timeout = 10000, what = 'the expected state', rule = 15 } = {}) {
+  // While a read-gated transition is pending in the fake, a wait that concerns it must
+  // outlast `delays.readCeiling` (plus one poll), so a page that never reads the
+  // in-progress state fails as `stuck`, naming the transition, and never as a bare
+  // timeout. `about` names the resource the wait concerns (a space id, an instance id, or
+  // the display name the transition carries): only that resource's pending transitions
+  // force the floor, so an unrelated transition in flight cannot fail a short wait for a
+  // start state. Without `about`, every pending gated transition counts.
+  async eventually(fn, { timeout = 10000, what = 'the expected state', rule = 15, about = null } = {}) {
+    const concerns = (x) => about === null || x.read.resource === about || x.name.includes(about)
+    const pending = this.fake.timers.filter(x => x.read && concerns(x)).map(x => x.name)
+    const floor = this.fake.delays.readCeiling + EVENTUALLY_POLL_MS
+    if (pending.length && timeout < floor) {
+      throw new StepFailure(`eventually(${JSON.stringify(what)}) was given timeout ${timeout} ms while ${pending.join(', ')} ` +
+        `is pending${about === null ? '' : ` for ${JSON.stringify(about)}`}; a wait for that end state must allow at least ` +
+        `delays.readCeiling + one poll (${floor} ms), or a transition the page never reads would fail as a bare timeout ` +
+        `instead of by name${about === null ? '; a wait about another resource says so with about: <id or name>' : ''}`)
+    }
     const end = Date.now() + timeout
     let last = ''
     while (Date.now() < end) {
       this.fake.tick()
       try { if (await fn()) return } catch (e) { last = e.message.split('\n')[0] }
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(r => setTimeout(r, EVENTUALLY_POLL_MS))
     }
     throw new StepFailure(`${what} did not appear within ${timeout / 1000}s without a manual refresh${last ? ` (${last})` : ''}`, rule)
   }

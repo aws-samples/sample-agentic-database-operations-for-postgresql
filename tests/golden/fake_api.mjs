@@ -9,7 +9,13 @@
 //   * state moves on over time the way the background tasks move it: an onboard is
 //     `configuring` then `configured` (and only then a member), a removal is `deleting`
 //     then gone (or `delete_failed` when its teardown is set to fail), a space deletion
-//     is `deleting` then gone, a failover swaps the roles, a route repair clears its flag;
+//     is `deleting` then gone, a failover swaps the roles, a route repair clears its flag.
+//     A transition runs its delay from the first GET whose successful answer SHOWS the
+//     resource in the state it moves on from (see _later and the `shows*` predicates), so
+//     "Configuring…" and "Deleting…" are always there to be seen and the end state
+//     arrives on the client's next poll, however slowly the page fetches. A transition
+//     nobody reads runs at a ceiling and is reported in `stuck`, which fails the step
+//     naming it;
 //   * it refuses what the real backend refuses, with the real backend's messages: a
 //     secret outside the owner's folder, a secret whose host is not the database's
 //     endpoint, an unsupported database, a manage call by anyone but the owner or a
@@ -28,6 +34,33 @@ export const GLOBAL_DB_REASON = 'Not supported yet: part of an Aurora Global Dat
 export const VAULT_OFF_PHRASE = 'turn off audit vault'
 // MEMBER_POLICY_VERSION in backend/app.py and SpaceDetail.jsx (the DBOpsPolicyVersion tag).
 export const MEMBER_POLICY_VERSION = '2'
+// What a background transition waits to have been read (see _later): a successful GET
+// whose body shows the resource in its in-progress state. `shown` walks a body as the
+// routes shape it: a list (the console's databases and candidates lists, the operator
+// app's `/api/my-spaces/<id>/databases`, the space list), a `{spaces: [...]}` or
+// `{databases: [...]}` envelope, or one record (a space, or the members view
+// `/api/database-members/<id>`, which names the database and carries no status: it
+// answers only while the database exists).
+const ok = (res) => res.status >= 200 && res.status < 300
+const shown = (body, match) => {
+  if (Array.isArray(body)) return body.some(x => x && typeof x === 'object' && match(x))
+  if (!body || typeof body !== 'object') return false
+  if (Array.isArray(body.spaces) || Array.isArray(body.databases)) return shown(body.spaces || body.databases, match)
+  return match(body)
+}
+// `resource` is the id the transition concerns, so a harness wait can say which resource it
+// is about (`h.eventually(..., { about })`) and be floored only by that resource's transitions.
+const showsSpace = (spaceId, state) => ({
+  resource: spaceId,
+  describe: `a successful GET whose body shows space ${spaceId} as ${state}`,
+  test: (req, res) => req.method === 'GET' && ok(res) && shown(res.body, x => x.space_id === spaceId && x.status === state),
+})
+const showsDatabase = (instanceId, state) => ({
+  resource: instanceId,
+  describe: `a successful GET whose body shows database ${instanceId} as ${state} (or its members view)`,
+  test: (req, res) => req.method === 'GET' && ok(res)
+    && shown(res.body, x => x.instance_id === instanceId && (x.status === state || Array.isArray(x.members))),
+})
 
 // code -> [label, target_type]; the subset of tools/aws/audit_log.py ACTIONS the fake writes.
 const ACTIONS = {
@@ -76,8 +109,14 @@ function defaultWorld() {
 }
 
 export class FakeBackend {
-  constructor({ delays = {}, world = defaultWorld() } = {}) {
-    this.delays = { configure: 2500, teardown: 2500, spaceTeardown: 2500, ...delays }
+  // `clock` is the fake's source of time (ms); a test hands in its own to drive the
+  // background transitions deterministically. `delays.readCeiling` bounds how long a
+  // gated transition waits to be read before it runs regardless (see _later): longer than
+  // the slowest page poll (the space list, 5 s), shorter than `eventually`'s 10 s default,
+  // so a transition the page never reads fails its step by name, not as a bare timeout.
+  constructor({ delays = {}, world = defaultWorld(), clock = Date.now } = {}) {
+    this.delays = { configure: 2500, teardown: 2500, spaceTeardown: 2500, readCeiling: 7500, ...delays }
+    this.clock = clock
     this.world = world
     this.users = new Map()       // sub -> { sub, email, name, role }
     this.spaces = new Map()      // space_id -> space
@@ -85,7 +124,8 @@ export class FakeBackend {
     this.secrets = new Map()     // arn -> { name, host, username, password }
     this.audit = []              // newest last
     this.auditSettings = { vault_enabled: true, retention_days: 365, floor_days: 365, effective_retention_days: 365, configured: false }
-    this.timers = []             // { at, run }
+    this.timers = []             // pending background transitions (see _later)
+    this.stuck = []              // transitions that ran at the ceiling because nobody read them
     this.requests = []           // { method, path, user, status }
     this.unhandled = []          // 'METHOD /path' the fake does not implement
     this.failures = []           // refusals: { method, path, status, detail, stage }
@@ -199,14 +239,43 @@ export class FakeBackend {
     }
   }
 
-  // Applies every background transition that is due.
-  tick() {
-    const t = Date.now()
-    const due = this.timers.filter(x => x.at <= t)
-    this.timers = this.timers.filter(x => x.at > t)
+  // Applies every background transition that is due at `t`, each exactly once. A gated
+  // transition (one scheduled with `read`) that no read has armed within
+  // `delays.readCeiling` of its scheduling runs now and is recorded in `stuck`.
+  tick(t = this.clock()) {
+    for (const x of this.timers) {
+      if (x.at === null && t - x.scheduledAt >= this.delays.readCeiling) {
+        x.at = t
+        this.stuck.push(`${x.name} was scheduled to finish ${x.delay} ms after the page read its in-progress state ` +
+          `(${x.read.describe}), but no such read arrived within ${this.delays.readCeiling} ms; it ran at that ceiling`)
+      }
+    }
+    const due = this.timers.filter(x => x.at !== null && x.at <= t)
+    this.timers = this.timers.filter(x => !due.includes(x))
     for (const d of due) d.run()
   }
-  _later(ms, run) { this.timers.push({ at: Date.now() + ms, run }) }
+  // Arms every gated transition that the request just served (the last in `requests`,
+  // handled at `t`, answered with `res`) is the first read of: a request later than the
+  // one that scheduled it whose answer satisfies `read.test(request, response)`. The
+  // transition is then due `delay` ms after that read's time.
+  _observe(t, res) {
+    const index = this.requests.length - 1
+    const r = this.requests[index]
+    if (r.method !== 'GET') return
+    for (const x of this.timers) {
+      if (x.at === null && index > x.mark && x.read.test(r, res)) x.at = t + x.delay
+    }
+  }
+  // Schedules background work, `name` saying what it is ("onboard orders-db"). With
+  // `read` (`{describe, test(request, response)}`, from showsSpace / showsDatabase: a
+  // successful GET whose body shows the resource in its in-progress state, "Deleting…"
+  // for this database on a databases list, say) the work finishes `ms` after the first
+  // such read served after this request; see _observe and the ceiling in tick. Without
+  // `read` it finishes `ms` from now.
+  _later(name, ms, run, read = null) {
+    const t = this.clock()
+    this.timers.push({ name, delay: ms, run, read, mark: this.requests.length, scheduledAt: t, at: read ? null : t + ms })
+  }
 
   // ── records ─────────────────────────────────────────────────────────────────
   _spaceRecord(id, owner, extra = {}) {
@@ -342,7 +411,8 @@ export class FakeBackend {
   // ── the HTTP surface ──────────────────────────────────────────────────────
   // Returns { status, body }. Never throws.
   handle({ method, url, headers = {}, body = null, app = '' }) {
-    this.tick()
+    const t = this.clock()
+    this.tick(t)
     const u = new URL(url)
     const path = u.pathname
     const q = Object.fromEntries(u.searchParams)
@@ -367,6 +437,7 @@ export class FakeBackend {
       this.failures.push({ method, path, status: res.status, detail: res.body?.detail || res.body?.error || '', stage: res.body?.stage || '', user: c?.user?.key || '-', app })
     }
     this.requests.push({ method, path, search: u.search, user: c?.user?.key || '-', app, status: res.status, body })
+    this._observe(t, res)
     return res
   }
 
@@ -411,7 +482,7 @@ const H = {
     if (s.status === 'deleting') return { message: 'Deleting', status: 'deleting', cleanup: [] }
     s.status = 'deleting'
     this._audit(c, 'space_delete', { space: s, target: s, before: { name: s.name } })
-    this._later(this.delays.spaceTeardown, () => {
+    this._later(`the teardown of space ${s.name}`, this.delays.spaceTeardown, () => {
       for (const rec of [...this.instances.values()]) {
         rec.candidate_space_ids = rec.candidate_space_ids.filter(x => x !== s.space_id)
         if (rec.member_space_ids.includes(s.space_id)) {
@@ -421,7 +492,7 @@ const H = {
       }
       this.spaces.delete(s.space_id)
       this._audit(null, 'space_delete_teardown_complete', { space: s, target: s, after: { result: 'complete' } })
-    })
+    }, showsSpace(s.space_id, 'deleting'))
     return { message: 'Deleting', status: 'deleting', cleanup: [] }
   },
   agentRolePolicy() {
@@ -541,7 +612,7 @@ const H = {
     rec.status = 'configuring'
     rec.secret_arn = arn
     rec.config_log = ['Database enriched', 'Creating VPC peering']
-    this._later(this.delays.configure, () => {
+    this._later(`the onboarding of ${rec.display_name}`, this.delays.configure, () => {
       if (!this.instances.has(rec.instance_id) || !this.spaces.has(s.space_id)) return
       rec.status = 'configured'
       rec.candidate_space_ids = rec.candidate_space_ids.filter(x => x !== s.space_id)
@@ -550,7 +621,7 @@ const H = {
       rec.config_log.push('Peering active, routes and security group rule in place', 'Connected as dbops_ro (verify-full)')
       this._refreshCount(s.space_id)
       this._audit(c, 'space_db_onboard', { space: s, target: rec, after: { mode: 'first_onboard', result: 'configured', member_count: rec.member_space_ids.length } })
-    })
+    }, showsDatabase(rec.instance_id, 'configuring'))
     return { status: 'configuring', message: 'Database enriched. Network configuration running in background.', endpoint: rec.endpoint, account_id: rec.account_id }
   },
   deleteDatabase({ c, m, q }) {
@@ -566,7 +637,7 @@ const H = {
     }
     rec.status = 'deleting'
     rec.config_error = ''
-    this._later(this.delays.teardown, () => {
+    this._later(`the removal of ${rec.display_name}`, this.delays.teardown, () => {
       if (rec.fail_teardown > 0) {
         rec.fail_teardown--
         rec.status = 'delete_failed'
@@ -578,7 +649,7 @@ const H = {
       this.instances.delete(rec.instance_id)
       this._refreshCount(s.space_id)
       this._audit(null, 'database_teardown_complete', { space: s, target: rec, after: { result: 'complete' } })
-    })
+    }, showsDatabase(rec.instance_id, 'deleting'))
     return { message: 'Deleting', status: 'deleting', cleanup: [] }
   },
   routeRepair({ c, m }) {

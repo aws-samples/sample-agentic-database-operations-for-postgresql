@@ -39,9 +39,27 @@ readable diff for any snapshot that changed, and a summary. Screenshots of every
   accounts (`putMemberRole`: whose ExternalId each trusts and its policy-version tag, which
   the account check reads). It moves state on the way the
   backend's background work does (onboard: configuring, then configured; delete: deleting,
-  then gone or Delete failed; space delete; failover; route repair). It refuses what the
-  backend refuses, with the backend's messages. **A route it does not implement fails the
-  step**, naming the route, so the fake cannot drift silently from the API.
+  then gone or Delete failed; space delete; failover; route repair). Each of these runs its
+  delay from the first successful GET whose body shows that resource in its in-progress
+  state (`showsSpace`, `showsDatabase`: the space list or the space itself as `deleting`;
+  the console's databases and candidates lists or the operator app's
+  `/api/my-spaces/<id>/databases` showing the database as `configuring` or `deleting`, or
+  its members view `/api/database-members/<id>`, which names it and carries no status), so
+  "Configuring…" and "Deleting…" are always there to be seen and the end state lands on the
+  page's next poll, however slowly the page fetches. A read of another space, a 404 or a
+  refused request on the same paths arms nothing. A transition the page never reads runs
+  anyway at a ceiling (`delays.readCeiling`, 7.5 s) and **fails the step naming the
+  transition**, so a page that stopped polling shows up as that, not as a bare timeout.
+  For that to hold, `h.eventually` refuses, while a gated transition it concerns is
+  pending, a `timeout` shorter than the ceiling plus one poll (7.7 s), naming the
+  transition that forced the floor: a wait for an end state keeps the default (10 s) or
+  passes a longer value; short timeouts are for start states and for steps with nothing
+  pending. A wait says which resource it is about with `about: <space id | instance id |
+  display name>`, and only that resource's pending transitions floor it, so a short wait
+  for one thing is not failed by something else in flight; without `about`, every pending
+  gated transition counts. It refuses what the backend refuses,
+  with the backend's messages. **A route it does not implement fails the step**, naming the
+  route, so the fake cannot drift silently from the API.
 - `rules.mjs` checks the page after every step: no raw AWS error text (18), no success right
   after a refusal (17), an operator gets no admin console (2), a non-owner has no enabled
   manage control and sends no change (3), nobody became an operator without being added (5).

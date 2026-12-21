@@ -19,7 +19,6 @@ tools.xid.XID_WRAPAROUND_MAX (2^31-1). This pins:
 Run:  python3 tests/test_xid_denominator.py
 """
 import pathlib
-import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]

@@ -106,7 +106,7 @@ cyclopts 4.25.2
   Source:  https://github.com/BrianPugh/cyclopts
   Used by: backend
 
-dnspython 2.9.1
+dnspython 2.9.2
   Licence: ISC
   Source:  https://github.com/rthalley/dnspython
   Used by: backend
@@ -195,7 +195,7 @@ jmespath 1.1.0
   Source:  https://github.com/jmespath/jmespath.py
   Used by: backend, batch
 
-joserfc 1.7.5
+joserfc 1.7.7
   Licence: BSD License
   Source:  https://github.com/authlib/joserfc
   Used by: backend
@@ -334,7 +334,7 @@ PyJWT 2.15.1
   Source:  https://github.com/jpadilla/pyjwt
   Used by: backend
 
-pypdf 6.21.2
+pypdf 6.21.4
   Licence: BSD-3-Clause
   Source:  https://github.com/py-pdf/pypdf
   Used by: backend

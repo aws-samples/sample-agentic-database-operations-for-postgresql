@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Base image pinned by digest for a reproducible, tamper-resistant build (the tag is
-# kept for readability). Dependabot refreshes the digest when a newer image ships.
-FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+# kept for readability). apt-get upgrade below applies Debian security fixes released
+# after the base digest; bump the digest by hand to move to a newer base.
+FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
         postgresql-client \
         bc \

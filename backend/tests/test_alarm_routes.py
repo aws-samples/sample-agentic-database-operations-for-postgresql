@@ -23,7 +23,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.update(RESOURCE_PREFIX="acme", ALARM_EMAIL_RECIPIENT="ops@example.com",
                   NOTIFICATION_TOPIC_ARN="arn:topic", CW_METRICS_NAMESPACE="acme/Metrics")
 
-from pydantic import BaseModel  # noqa: E402
+try:
+    from pydantic import BaseModel  # noqa: E402
+except ImportError:
+    # The route handlers declare pydantic request models, so the test needs the real
+    # library; a stub would change what the handlers validate.
+    print("SKIP: pydantic is not installed (pip install pydantic) - alarm route tests not run")
+    sys.exit(0)
 from tools.aws import db_alarms  # noqa: E402
 
 APP_SRC = (pathlib.Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")

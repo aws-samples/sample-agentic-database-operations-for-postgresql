@@ -338,6 +338,8 @@ print("")
 print("══ make destroy deletes an empty vault bucket and keeps a locked one ══")
 # Driven end to end through `make destroy` with a fake aws CLI on PATH, so the shell the
 # recipe actually runs (one command, sourced name list, JMESPath queries) is exercised.
+# stdin is a pipe, so the account gate cannot ask; CONFIRM_AWS_ACCOUNT answers it the way
+# a script does, and the piped line is the destroy target's own typed consent.
 FAKE_AWS = r"""#!/usr/bin/env bash
 echo "aws $*" >> "$FAKE_LOG"
 case "$*" in
@@ -362,7 +364,8 @@ if shutil.which("make") and shutil.which("bash"):
         fake.write_text(FAKE_AWS, encoding="utf-8")
         fake.chmod(0o755)
         log = Path(tmp) / "calls.log"
-        env = dict(os.environ, PATH=f"{tmp}:{os.environ.get('PATH', '')}", FAKE_LOG=str(log))
+        env = dict(os.environ, PATH=f"{tmp}:{os.environ.get('PATH', '')}", FAKE_LOG=str(log),
+                   CONFIRM_AWS_ACCOUNT="123456789012")
         env.pop("AWS_PROFILE", None)
         try:
             run = subprocess.run(

@@ -34,9 +34,9 @@ DEPLOY_ENV := $(ENV)
 endif
 
 # Targets that read or write an environment's settings or deploy it.
-ENV_TARGETS := preflight config deploy deploy-all stage images deploy-stack deploy-stack-run \
-               deploy-spas destroy purge-orphans outputs env cognito-user logs test-scan smoke \
-               check-settings settings-report
+ENV_TARGETS := preflight config deploy deploy-all deploy-all-run stage images deploy-stack \
+               deploy-stack-run deploy-spas destroy purge-orphans outputs env cognito-user logs \
+               test-scan smoke check-settings settings-report
 
 # Nothing named an environment, and no single-environment deploy.config is in use: ask,
 # before deploy.<name>.config is included below. Only when a goal needs one - `make help`
@@ -87,8 +87,12 @@ ENV_AWS_PROFILE := $(AWS_PROFILE)
 # so a target that rewrites the file cannot see its own writes - $(INITIAL_ADMIN_EMAIL)
 # would still be the value from before the adopt, and worse, would be passed to
 # CloudFormation as an empty override. A fresh make re-parses.
+# The adopt writes the settings file from the deployed stack, so it runs behind the
+# account gate (see WHICH ACCOUNT below) and under the confirmed id. The report needs no
+# confirmed id, so it stays on its own line: `make -n check-settings` recurses into it
+# without running the gate.
 check-settings:
-	@./deployment/configure.py --adopt
+	@$(CONFIRM); $(CONFIRMED_ENV) ./deployment/configure.py --adopt
 	@$(MAKE) --no-print-directory settings-report
 
 # Purely a report: it prints the effective settings (check-config.sh) and the template
@@ -122,6 +126,9 @@ NOTIFICATION_EMAIL  ?=
 EMAIL_SENDER_ADDRESS ?=
 EMAIL_SENDER_NAME    ?=
 
+# make test runs the golden harness (Playwright, needs a browser) unless GOLDEN=0.
+GOLDEN ?= 1
+
 # WHICH ACCOUNT: from the shell, never from deploy.config.
 #
 # Credentials are ambient session context, not deployment configuration. The profile
@@ -135,8 +142,8 @@ EMAIL_SENDER_NAME    ?=
 #     removed still carry one.
 #   * a stale saved profile silently redirecting a deploy is precisely what pointed a
 #     `make destroy` at a different account than the operator's shell was on.
-# Falling back to the default credential chain fails loudly in check-config.sh, which is
-# the better failure.
+# A default credential chain that resolves to no account fails loudly at the account gate
+# below, which is the better failure.
 #
 # `make deploy AWS_PROFILE=x` still works: a command-line variable beats an assignment.
 AWS_PROFILE := $(ENV_AWS_PROFILE)
@@ -149,6 +156,34 @@ export AWS_REGION
 # call - help, clean - do not pay for one.
 AWS_ACCOUNT_ID = $(shell aws sts get-caller-identity --query Account --output text 2>/dev/null)
 ARTIFACTS_BUCKET ?= $(RESOURCE_PREFIX)-artifacts-$(AWS_ACCOUNT_ID)-$(AWS_REGION)
+
+# The account gate. Every target that creates, changes or deletes something in the
+# account, or writes an environment's settings from it (an adopt, the settings walk),
+# runs it before its first such action: preflight, check-settings, config, deploy,
+# deploy-all, stage, images, deploy-stack, deploy-spas, cognito-user, test-scan,
+# purge-orphans and destroy (tests/test_deploy_confirm.py derives this set from the
+# recipes). The gate resolves the account through STS, prints account, region,
+# credentials source and stack, refuses credentials for another account than the
+# environment's, and then needs the account id back:
+#
+#   CONFIRM_AWS_ACCOUNT=<12-digit id> make deploy     scripts and CI
+#   make deploy                                       on a terminal, type it when asked
+#
+# Anything else - unset and no terminal, a different id, no usable credentials - stops
+# with how to fix it. Read-only targets (check, test, lock, outputs, logs, help, ...)
+# never run it.
+#
+# The gate's report and prompt go to stderr; its stdout is the confirmed account id, so
+# $(CONFIRM) captures it into CONFIRMED (a refused gate ends the recipe). A recipe that
+# runs further steps continues in the same shell (`; \`) and hands the id to them with
+# $(CONFIRMED_ENV): each step's own gate resolves the account again, compares it with
+# the handed-down id and prints one line, so one answer covers a whole deploy while
+# credentials that move to another account mid-run are refused by the step that notices.
+# configure.py's adopt and settings walk, run under that id, refuse to write anything a
+# stack or a live setting in another account answered.
+CONFIRM_ACCOUNT = STACK_NAME='$(STACK_NAME)' ./deployment/configure.py --confirm-account
+CONFIRM = CONFIRMED=$$($(CONFIRM_ACCOUNT)) || exit 1
+CONFIRMED_ENV = CONFIRM_AWS_ACCOUNT="$$CONFIRMED" CONFIRM_AWS_ACCOUNT_HANDED_DOWN=1
 
 CONTAINER_CMD := $(shell command -v docker 2>/dev/null || command -v finch 2>/dev/null || command -v podman 2>/dev/null || command -v nerdctl 2>/dev/null)
 
@@ -179,6 +214,10 @@ help:
 	@echo "    make envs          List saved environments: account, region, stack, VPC range"
 	@echo "    make cognito-user  Create a console user"
 	@echo ""
+	@echo "  Every target that changes the account or writes settings from it first prints the"
+	@echo "  account, region, profile and stack it resolved and stops until you confirm that"
+	@echo "  account: type the id when asked, or set CONFIRM_AWS_ACCOUNT=<12-digit id> (CI)."
+	@echo ""
 	@echo "  Individual steps (deploy runs all four in order)"
 	@echo "    make stage         Build + upload templates and Lambda artifacts"
 	@echo "    make images        Build + push the backend and batch images"
@@ -188,6 +227,7 @@ help:
 	@echo "  Verify"
 	@echo "    make check         Static checks (no AWS, no containers)"
 	@echo "    make test          Unit tests + checker guard tests + golden harness"
+	@echo "    make test GOLDEN=0 The same without the golden harness (no browser needed)"
 	@echo "    make golden        Golden harness, Tier A (built apps, fake backend)"
 	@echo "    make golden-update Rewrite the golden text snapshots"
 	@echo "    make smoke         Smoke-test the deployed stack"
@@ -251,12 +291,13 @@ preflight:
 	else echo "❌ not found"; PASS=false; fi; \
 	echo ""; \
 	echo "🔍 Checking deployment settings..."; \
-	./deployment/configure.py --adopt; \
+	$(CONFIRM); \
+	$(CONFIRMED_ENV) ./deployment/configure.py --adopt || exit 1; \
 	if ./deployment/configure.py --verify >/dev/null 2>&1; then \
 		$(MAKE) --no-print-directory settings-report; \
 	elif [ -t 0 ]; then \
 		echo "   Deployment settings need a few values. Let's set them now."; \
-		$(MAKE) --no-print-directory config || exit 1; \
+		$(CONFIRMED_ENV) $(MAKE) --no-print-directory config || exit 1; \
 		echo ""; \
 		echo "🔍 Deployment settings..."; \
 		$(MAKE) --no-print-directory settings-report; \
@@ -269,9 +310,9 @@ preflight:
 	if [ "$$PASS" != "true" ]; then echo "❌ Fix the issues above and re-run."; exit 1; fi; \
 	if [ -t 0 ]; then \
 		if ./deployment/configure.py --confirm "Change any of the settings above?"; then \
-			$(MAKE) --no-print-directory config || exit 1; \
+			$(CONFIRMED_ENV) $(MAKE) --no-print-directory config || exit 1; \
 			echo ""; \
-			$(MAKE) --no-print-directory check-settings; \
+			$(CONFIRMED_ENV) $(MAKE) --no-print-directory check-settings; \
 			./deployment/configure.py --verify >/dev/null 2>&1 || exit 1; \
 		fi; \
 	fi; \
@@ -282,8 +323,12 @@ preflight:
 # Seeds deploy.config from the committed deploy.config.example on first run, so the
 # file keeps its explanatory comments instead of becoming a list of bare keys.
 # Gitignored: it holds an account-specific bucket name and the admin's email.
+# The walk offers the deployed stack's values and the live account's settings as defaults
+# and writes the file, so it runs behind the gate and under the confirmed id: an answer
+# from another account is refused and the file is left as it was.
 config:
-	@./deployment/configure.py
+	@$(CONFIRM); \
+	$(CONFIRMED_ENV) ./deployment/configure.py
 
 # Regenerate the pinned, hashed dependency locks (backend/ and batch/ requirements.txt)
 # from the requirements.in sources after editing them. The images install with
@@ -295,25 +340,28 @@ lock:
 # Deploy steps
 # ──────────────────────────────────────────────────────────────────────────────
 stage:
-	@./deployment/configure.py --check-account
+	@$(CONFIRM)
 	@AWS_REGION=$(AWS_REGION) ./deployment/build-s3-dist.sh \
 		"$(ARTIFACTS_BUCKET)" "$(SOLUTION_NAME)" "$(VERSION)" --upload
 
 images:
-	@./deployment/configure.py --check-account
+	@$(CONFIRM)
 	@AWS_REGION=$(AWS_REGION) ./deployment/build-images.sh "$(RESOURCE_PREFIX)" "$(AWS_REGION)"
 
-# Adopt any missing settings from the deployed stack, then hand off to a SUB-make so
-# the freshly written file is actually parsed. Without the split, a just-adopted
-# InitialAdminEmail is still empty in this process and would be passed as an empty
-# override - blanking on the deployed stack the very value it was read from.
+# Confirm the account, adopt any missing settings from the deployed stack, then hand off
+# to a SUB-make so the freshly written file is actually parsed. Without the split, a
+# just-adopted InitialAdminEmail is still empty in this process and would be passed as
+# an empty override - blanking on the deployed stack the very value it was read from.
+# The adopt runs under the confirmed id: it writes nothing from a stack whose own id
+# names another account.
 .PHONY: deploy-stack deploy-stack-run
 deploy-stack:
-	@./deployment/configure.py --adopt --quiet
-	@$(MAKE) --no-print-directory deploy-stack-run
+	@$(CONFIRM); \
+	$(CONFIRMED_ENV) ./deployment/configure.py --adopt --quiet || exit 1; \
+	$(CONFIRMED_ENV) $(MAKE) --no-print-directory deploy-stack-run
 
 deploy-stack-run:
-	@./deployment/configure.py --check-account
+	@$(CONFIRM)
 	@if [ ! -f "$(DEPLOY_STATE_DIR)/.artifacts-env" ]; then \
 		echo "❌ $(DEPLOY_STATE_DIR)/.artifacts-env missing — run 'make stage' first."; exit 1; fi
 	@if [ ! -f "$(DEPLOY_STATE_DIR)/.images-env" ]; then \
@@ -410,34 +458,42 @@ deploy-stack-run:
 	@echo "✅ Stack deployed"
 
 deploy-spas:
-	@./deployment/configure.py --check-account
+	@$(CONFIRM)
 	@APP_NAME='$(APP_NAME)' AWS_REGION=$(AWS_REGION) \
 		./deployment/deploy-spas.sh "$(STACK_NAME)" "$(AWS_REGION)"
 
-# `make deploy` prompts only when there is no saved config, so a redeploy is a
-# single command with no questions.
+# `make deploy` asks for settings only when there is no usable saved config, so a
+# redeploy is a single command with one question: the account id.
 # Prompts when the settings are missing OR unusable, not merely when the file is
 # absent. An existing deploy.config with an empty admin email would otherwise sail
 # past this and fail 30 minutes later - or worse, succeed and mail the temporary
 # password to whoever was in an inherited file.
+# The adopt, the settings walk and the four steps all run under the confirmed id.
 deploy:
-	@./deployment/configure.py --check-account
-	@./deployment/configure.py --adopt
-	@if ! ./deployment/configure.py --verify 2>/dev/null; then \
+	@$(CONFIRM); \
+	$(CONFIRMED_ENV) ./deployment/configure.py --adopt || exit 1; \
+	if ! ./deployment/configure.py --verify 2>/dev/null; then \
 		if [ -t 0 ]; then \
 			./deployment/configure.py --verify || true; \
 			echo "   Let's fill them in."; \
-			$(MAKE) --no-print-directory config; \
+			$(CONFIRMED_ENV) $(MAKE) --no-print-directory config || exit 1; \
 		else \
 			./deployment/configure.py --verify; exit 1; \
 		fi; \
-	fi
-	@$(MAKE) --no-print-directory deploy-all
+	fi; \
+	$(CONFIRMED_ENV) $(MAKE) --no-print-directory deploy-all-run
+
+# Confirms the account once, then runs the four steps with the confirmed id so each
+# step's own gate passes without asking again.
+deploy-all:
+	@$(CONFIRM); \
+	$(CONFIRMED_ENV) $(MAKE) --no-print-directory deploy-all-run
 
 # Order matters: templates and Lambda archives must exist in S3 before the stack
 # references them, images before the stack creates the runtime and job definition,
 # and the SPAs last because config.js is built from stack outputs.
-deploy-all: stage images deploy-stack deploy-spas
+.PHONY: deploy-all-run
+deploy-all-run: stage images deploy-stack deploy-spas
 	@echo ""
 	@echo "🎉 Deployment complete."
 	@echo ""
@@ -460,6 +516,7 @@ env:
 	@python3 deployment/generate-env.py --stack-name $(STACK_NAME) --region $(AWS_REGION)
 
 cognito-user:
+	@$(CONFIRM)
 	@cd infrastructure && AWS_REGION=$(AWS_REGION) STACK_NAME=$(STACK_NAME) ./create-user.sh
 
 dev:
@@ -483,6 +540,7 @@ test-scan:
 		echo "   (an empty payload scanned nothing and reported success)"; \
 		exit 1; \
 	fi
+	@$(CONFIRM)
 	@aws lambda invoke --region $(AWS_REGION) \
 		--function-name $(RESOURCE_PREFIX)-scan-trigger \
 		--payload '{"instance_id":"$(INSTANCE_ID)"}' /tmp/$(RESOURCE_PREFIX)-scan.json >/dev/null && \
@@ -571,6 +629,10 @@ test:
 	@if command -v node >/dev/null 2>&1; then node tests/test_model_trace_label.mjs; \
 	else echo "  --   node not installed - skipped"; fi
 	@echo ""
+	@echo "── golden fake background transitions (read-gated, bounded) tests ──"
+	@if command -v node >/dev/null 2>&1; then node tests/test_golden_fake_timers.mjs; \
+	else echo "  --   node not installed - skipped"; fi
+	@echo ""
 	@echo "── model resolution tests ──"
 	@python3 tests/test_model_resolution.py
 	@echo ""
@@ -643,17 +705,27 @@ test:
 	@echo "── deployment environments tests ──"
 	@python3 tests/test_deploy_envs.py
 	@echo ""
+	@echo "── account confirmation on mutating targets ──"
+	@python3 tests/test_deploy_confirm.py
+	@echo ""
 	@echo "── KMS managed keys on a first deploy ──"
 	@python3 tests/test_kms_first_use.py
 	@echo ""
 	@echo "── audit settings (configure) tests ──"
 	@python3 tests/test_configure_audit.py
 	@echo ""
+	@echo "── settings schema (configure --schema) tests ──"
+	@python3 tests/test_configure_schema.py
+	@echo ""
 	@echo "── documentation accuracy tests ──"
 	@python3 tests/test_docs_accuracy.py
 	@echo ""
-	@echo "── golden harness Tier A (all scenarios, ~50 s) ──"
-	@node tests/golden/run.mjs
+	@if [ "$(GOLDEN)" = "0" ]; then \
+		echo "── golden harness Tier A: skipped (GOLDEN=0) ──"; \
+	else \
+		echo "── golden harness Tier A (all scenarios, ~50 s) ──"; \
+		node tests/golden/run.mjs; \
+	fi
 
 	@echo ""
 	@echo "── supply-chain build guard tests ──"
@@ -776,7 +848,7 @@ smoke:
 # see deployment/destroy/confirm.sh for why they are not here. This target is only a
 # convenient way to reach it.
 purge-orphans:
-	@./deployment/configure.py --check-account
+	@$(CONFIRM)
 	@./deployment/destroy/purge-orphans.sh "$(STACK_NAME)" "$(RESOURCE_PREFIX)" "$(AWS_REGION)"
 
 # CloudTrail bucket is deliberately RETAIN so the audit trail survives teardown.
@@ -790,8 +862,9 @@ destroy:
 	@# names a cluster rather than the flag. Check it up front and say what to do.
 	@# (Comments live up here: inside the one backslash-continued shell command below,
 	@# an '@#' line would reach the shell as a command and end the recipe.)
-	@# An environment pinned to another account refuses before anything is described.
-	@./deployment/configure.py --check-account
+	@# The account gate refuses before anything is described; the typed token below is
+	@# the consent to delete, on top of it.
+	@$(CONFIRM)
 	@ACCT=$$(aws sts get-caller-identity --query Account --output text 2>/dev/null); \
 	if [ -z "$$ACCT" ]; then \
 		echo "❌ No usable AWS credentials — refusing to delete anything."; exit 1; fi; \

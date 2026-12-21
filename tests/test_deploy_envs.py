@@ -151,30 +151,47 @@ with tempfile.TemporaryDirectory() as tmp:
 
 print("")
 print("== an environment refuses credentials for another account ==")
+# The confirmation itself (CONFIRM_AWS_ACCOUNT, the typed prompt) is pinned in
+# tests/test_deploy_confirm.py; here the account is confirmed so the pin is what decides.
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
     saved = (configure.CONFIG, configure.account_for)
+    saved_env = os.environ.get(configure.CONFIRM_VAR)
+    quiet = contextlib.redirect_stdout(io.StringIO())
     try:
         configure.CONFIG = write_cfg(tmp, "prod", ACCOUNT_ID="", AWS_REGION="eu-west-1")
         configure.account_for = lambda profile: "111111111111"
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = configure.check_account()
+        os.environ[configure.CONFIRM_VAR] = "111111111111"
+        with quiet, contextlib.redirect_stderr(io.StringIO()):
+            rc = configure.confirm_account()
         pinned = configure.parse(configure.CONFIG.read_text().splitlines()).get("ACCOUNT_ID")
-        check(rc == 0 and pinned == "111111111111", "first run: the account is recorded")
-        with contextlib.redirect_stdout(io.StringIO()):
-            check(configure.check_account() == 0, "same account: allowed")
+        check(rc == 0 and pinned == "111111111111", "first confirmed run: the account is recorded")
+        with quiet, contextlib.redirect_stderr(io.StringIO()):
+            check(configure.confirm_account() == 0, "same account: allowed")
         configure.account_for = lambda profile: "222222222222"
+        os.environ[configure.CONFIRM_VAR] = "222222222222"
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            rc = configure.check_account()
+        with quiet, contextlib.redirect_stderr(err):
+            rc = configure.confirm_account()
         check(rc == 1 and "111111111111" in err.getvalue() and "222222222222" in err.getvalue(),
-              "another account: refused, naming both")
+              "another account: refused, naming both, even when confirmed")
         configure.account_for = lambda profile: ""
-        check(configure.check_account() == 0, "no credentials: left to the steps that report it")
+        err = io.StringIO()
+        with quiet, contextlib.redirect_stderr(err):
+            rc = configure.confirm_account()
+        check(rc == 1 and "does not resolve" in err.getvalue(), "no credentials: refused, saying so")
+        configure.account_for = lambda profile: "333333333333"
+        os.environ[configure.CONFIRM_VAR] = "333333333333"
         configure.CONFIG = root / "deploy.none.config"
-        check(configure.check_account() == 0, "no config yet: nothing to compare")
+        with quiet, contextlib.redirect_stderr(io.StringIO()):
+            check(configure.confirm_account() == 0 and not configure.CONFIG.exists(),
+                  "no config yet: nothing to compare, nothing written")
     finally:
         configure.CONFIG, configure.account_for = saved
+        if saved_env is None:
+            os.environ.pop(configure.CONFIRM_VAR, None)
+        else:
+            os.environ[configure.CONFIRM_VAR] = saved_env
 
 print("")
 print("== asking for the environment ==")
@@ -295,12 +312,12 @@ check('dist="$DEPLOY_STATE_DIR/spa/$app"' in spa and '--outDir "$dist"' in spa
       "deploy-spas.sh builds into the environment's directory, under a per-app lock")
 check('. "$(DEPLOY_STATE_DIR)/.artifacts-env"' in mk and 'deployment/.artifacts-env ]' not in mk,
       "the stack deploy reads the environment's .artifacts-env and .images-env")
-for target in ("stage:", "images:", "deploy-stack-run:", "deploy-spas:", "deploy:", "purge-orphans:"):
+for target in ("stage:", "images:", "deploy-stack:", "deploy-stack-run:", "deploy-spas:", "deploy:",
+               "deploy-all:", "purge-orphans:"):
     body = mk.split(f"\n{target}", 1)[1].split("\n\n", 1)[0]
-    check("configure.py --check-account" in body.split("\n")[1],
-          f"{target} checks the account before anything else")
+    check("$(CONFIRM)" in body.split("\n")[1], f"{target} confirms the account before anything else")
 destroy = mk.split("\ndestroy:", 1)[1].split("\n\n", 1)[0]
-check("--check-account" in destroy.split("@ACCT=")[0], "destroy checks the account before describing anything")
+check("$(CONFIRM)" in destroy.split("@ACCT=")[0], "destroy confirms the account before describing anything")
 
 print("")
 print("== the web-app build runs one environment at a time ==")
